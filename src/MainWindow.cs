@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -24,6 +25,7 @@ namespace MicMixer
         private readonly UserSettings _settings;
 
         private List<AudioEndpointInfo> _renderDevices = new List<AudioEndpointInfo>();
+        private List<AudioEndpointInfo> _monitorDevices = new List<AudioEndpointInfo>();
         private List<AudioEndpointInfo> _captureDevices = new List<AudioEndpointInfo>();
         private List<AppSourceItem> _allApps = new List<AppSourceItem>();
         private readonly ObservableCollection<AppSourceItem> _filteredApps = new ObservableCollection<AppSourceItem>();
@@ -36,6 +38,8 @@ namespace MicMixer
         private WinForms.ToolStripMenuItem _trayToggleRunItem;
         private WinForms.ToolStripMenuItem _trayToggleAppMuteItem;
         private WinForms.ToolStripMenuItem _trayToggleMicMuteItem;
+        private WinForms.ToolStripMenuItem _trayToggleAutoTuneItem;
+        private WinForms.ToolStripMenuItem _trayToggleMonitorItem;
 
         private Ellipse _liveDot;
         private TextBlock _liveStatusText;
@@ -68,6 +72,35 @@ namespace MicMixer
         private CheckBox _gateCheck;
         private CheckBox _monoMicCheck;
 
+        private ToggleButton _autoTuneToggle;
+        private Button _autoTuneExpandBtn;
+        private FrameworkElement _autoTuneBody;
+        private TextBlock _autoTuneNoteText;
+        private PitchCorrectionMeter _autoTunePitchMeter;
+        private ComboBox _autoTuneKeyCombo;
+        private ComboBox _autoTuneScaleCombo;
+        private Slider _autoTuneRetuneSlider;
+        private TextBlock _autoTuneRetuneText;
+        private Slider _autoTuneAmountSlider;
+        private TextBlock _autoTuneAmountText;
+        private Slider _autoTuneHumanizeSlider;
+        private TextBlock _autoTuneHumanizeText;
+        private Slider _autoTuneTransposeSlider;
+        private TextBlock _autoTuneTransposeText;
+        private Slider _autoTuneFormantSlider;
+        private TextBlock _autoTuneFormantText;
+        private Slider _autoTuneMixSlider;
+        private TextBlock _autoTuneMixText;
+        private readonly List<Button> _autoTunePresetBtns = new List<Button>();
+        private bool _suppressAutoTuneEvents;
+        private bool _autoTuneExpanded = true;
+
+        private ToggleButton _monitorToggle;
+        private ComboBox _monitorDeviceCombo;
+        private Slider _monitorVolSlider;
+        private TextBlock _monitorVolText;
+        private bool _suppressMonitorToggleEvents;
+
         private ComboBox _realMicCombo;
         private ComboBox _virtualMicCombo;
         private Ellipse _routeDot;
@@ -88,10 +121,10 @@ namespace MicMixer
             LoadEmbeddedStyles();
 
             Title = "MicMixer";
-            Width = 960;
-            Height = 696;
-            MinWidth = 860;
-            MinHeight = 668;
+            Width = 1040;
+            Height = 918;
+            MinWidth = 900;
+            MinHeight = 680;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = BrushRes("BgCanvas");
             Foreground = BrushRes("TextPrimary");
@@ -181,6 +214,89 @@ namespace MicMixer
             _engine.AutoDuckEnabled = _settings.AutoDuck;
             _engine.NoiseGateEnabled = _settings.NoiseGate;
             _engine.ForceMonoMic = _settings.ForceMonoMic;
+            _monitorVolSlider.Value = Math.Max(0, Math.Min(150, _settings.MonitorVolumePercent));
+            _monitorVolText.Text = _settings.MonitorVolumePercent + "%";
+            _engine.MonitorVolume = _settings.MonitorVolumePercent / 100f;
+            ApplyAutoTuneSettingsToUi();
+        }
+
+        private void ApplyAutoTuneSettingsToUi()
+        {
+            _suppressAutoTuneEvents = true;
+            try
+            {
+                _autoTuneToggle.IsChecked = _settings.AutoTuneEnabled;
+                _autoTuneKeyCombo.SelectedIndex = Math.Max(0, Math.Min(AutoTuneProcessor.KeyNames.Length - 1, _settings.AutoTuneKey));
+                _autoTuneScaleCombo.SelectedIndex = Math.Max(0, Math.Min(AutoTuneProcessor.ScaleNames.Length - 1, _settings.AutoTuneScale));
+                _autoTuneRetuneSlider.Value = Math.Max(0, Math.Min(100, _settings.AutoTuneRetuneMs));
+                _autoTuneAmountSlider.Value = Math.Max(0, Math.Min(100, _settings.AutoTuneAmountPercent));
+                _autoTuneHumanizeSlider.Value = Math.Max(0, Math.Min(100, _settings.AutoTuneHumanizePercent));
+                _autoTuneTransposeSlider.Value = Math.Max(-12, Math.Min(12, _settings.AutoTuneTransposeSemitones));
+                _autoTuneFormantSlider.Value = Math.Max(-30, Math.Min(35, _settings.AutoTuneFormantPercent));
+                _autoTuneMixSlider.Value = Math.Max(0, Math.Min(100, _settings.AutoTuneMixPercent));
+            }
+            finally
+            {
+                _suppressAutoTuneEvents = false;
+            }
+            SyncAutoTuneToEngineAndLabels();
+        }
+
+        private void SyncAutoTuneToEngineAndLabels()
+        {
+            bool enabled = _autoTuneToggle.IsChecked == true;
+            int key = Math.Max(0, _autoTuneKeyCombo.SelectedIndex);
+            int scale = Math.Max(0, _autoTuneScaleCombo.SelectedIndex);
+            int retune = (int)Math.Round(_autoTuneRetuneSlider.Value);
+            int amount = (int)Math.Round(_autoTuneAmountSlider.Value);
+            int humanize = (int)Math.Round(_autoTuneHumanizeSlider.Value);
+            int transpose = (int)Math.Round(_autoTuneTransposeSlider.Value);
+            int formant = (int)Math.Round(_autoTuneFormantSlider.Value);
+            int mix = (int)Math.Round(_autoTuneMixSlider.Value);
+
+            _settings.AutoTuneEnabled = enabled;
+            _settings.AutoTuneKey = key;
+            _settings.AutoTuneScale = scale;
+            _settings.AutoTuneRetuneMs = retune;
+            _settings.AutoTuneAmountPercent = amount;
+            _settings.AutoTuneHumanizePercent = humanize;
+            _settings.AutoTuneTransposeSemitones = transpose;
+            _settings.AutoTuneFormantPercent = formant;
+            _settings.AutoTuneMixPercent = mix;
+
+            _engine.AutoTuneEnabled = enabled;
+            _engine.AutoTuneKey = key;
+            _engine.AutoTuneScale = scale;
+            _engine.AutoTuneRetuneMs = retune;
+            _engine.AutoTuneAmount = amount / 100f;
+            _engine.AutoTuneHumanize = humanize / 100f;
+            _engine.AutoTuneTransposeSemitones = transpose;
+            _engine.AutoTuneFormantShift = formant / 100f;
+            _engine.AutoTuneMix = mix / 100f;
+
+            _autoTuneToggle.Content = enabled ? "Đang bật" : "Đang tắt";
+            _autoTuneBody.Opacity = enabled ? 1.0 : 0.72;
+            if (!enabled)
+            {
+                _autoTuneNoteText.Text = "-- → --";
+                _autoTuneNoteText.Foreground = BrushRes("TextMuted");
+                _autoTunePitchMeter.Reset();
+            }
+
+            string retuneTag = retune <= 3 ? " (Robot)" : (retune <= 25 ? " (Nhanh)" : (retune <= 55 ? " (Vừa)" : " (Tự nhiên)"));
+            _autoTuneRetuneText.Text = retune + " ms" + retuneTag;
+            _autoTuneAmountText.Text = amount + "%";
+            _autoTuneHumanizeText.Text = humanize + "%";
+            _autoTuneTransposeText.Text = (transpose > 0 ? "+" : "") + transpose + " st";
+            string formantTag = formant >= 24 ? " (Nữ cao)" : (formant >= 10 ? " (Nữ)" : (formant <= -8 ? " (Trầm)" : " (Gốc)"));
+            _autoTuneFormantText.Text = (formant > 0 ? "+" : "") + formant + "%" + formantTag;
+            _autoTuneMixText.Text = mix + "%";
+
+            if (_trayToggleAutoTuneItem != null)
+                _trayToggleAutoTuneItem.Text = enabled ? "Tắt Auto-Tune" : "Bật Auto-Tune";
+
+            UpdatePresetHighlights(retune, amount, humanize, transpose, formant, mix);
+            UpdateTransportPatchSummary();
         }
 
         private static string FormatGainReadout(int percent)
@@ -451,26 +567,32 @@ namespace MicMixer
 
         private UIElement BuildStudioDesk()
         {
-            var desk = new Grid { Margin = new Thickness(24, 16, 24, 20) };
+            var desk = new Grid { Margin = new Thickness(24, 16, 24, 18) };
             desk.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             desk.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            desk.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             desk.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             var topBar = BuildTopBar();
             Grid.SetRow(topBar, 0);
             desk.Children.Add(topBar);
 
-            var console = BuildConsoleCard();
-            Grid.SetRow(console, 1);
-            desk.Children.Add(console);
+            var deskScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(0, 0, 2, 0)
+            };
+            var deskStack = new StackPanel();
+            deskStack.Children.Add(BuildConsoleCard());
+            deskStack.Children.Add(BuildAutoTuneCard());
+            deskStack.Children.Add(BuildRoutingCard());
+            deskScroll.Content = deskStack;
 
-            var routing = BuildRoutingCard();
-            Grid.SetRow(routing, 2);
-            desk.Children.Add(routing);
+            Grid.SetRow(deskScroll, 1);
+            desk.Children.Add(deskScroll);
 
             var transport = BuildTransportBar();
-            Grid.SetRow(transport, 3);
+            Grid.SetRow(transport, 2);
             desk.Children.Add(transport);
 
             return desk;
@@ -478,7 +600,7 @@ namespace MicMixer
 
         private UIElement BuildTopBar()
         {
-            var bar = new Grid { Height = 32, Margin = new Thickness(0, 0, 0, 16) };
+            var bar = new Grid { Height = 32, Margin = new Thickness(0, 0, 0, 10) };
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -584,7 +706,7 @@ namespace MicMixer
                 BorderBrush = BrushRes("Hairline"),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(20, 16, 20, 16)
+                Padding = new Thickness(18, 12, 18, 12)
             };
 
             var grid = new Grid();
@@ -592,7 +714,7 @@ namespace MicMixer
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var head = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 8) };
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -637,7 +759,7 @@ namespace MicMixer
             };
             _appMutePad.Click += OnToggleAppMute;
 
-            body.Children.Add(new Border { Height = 16 });
+            body.Children.Add(new Border { Height = 10 });
 
             TextBlock unusedDuck;
             body.Children.Add(BuildChannelStrip(
@@ -663,7 +785,7 @@ namespace MicMixer
             {
                 Height = 1,
                 Background = BrushRes("Hairline"),
-                Margin = new Thickness(0, 16, 0, 14)
+                Margin = new Thickness(0, 10, 0, 10)
             });
 
             body.Children.Add(BuildMasterBusStrip());
@@ -675,8 +797,8 @@ namespace MicMixer
             {
                 BorderBrush = BrushRes("Hairline"),
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 12, 0, 0),
-                Margin = new Thickness(0, 16, 0, 0)
+                Padding = new Thickness(0, 10, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
             };
 
             var dspRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -910,6 +1032,405 @@ namespace MicMixer
             return (DataTemplate)XamlReader.Parse(xaml);
         }
 
+        private Border BuildAutoTuneCard()
+        {
+            var card = new Border
+            {
+                Background = BrushRes("BgCard"),
+                BorderBrush = BrushRes("Hairline"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(18, 12, 18, 12),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+
+            var root = new StackPanel();
+
+            var header = new Grid();
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var title = new TextBlock
+            {
+                Text = "Auto-Tune",
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                Foreground = BrushRes("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
+            Grid.SetColumn(title, 0);
+            header.Children.Add(title);
+
+            _autoTuneToggle = new ToggleButton
+            {
+                Content = "Đang tắt",
+                Style = StyleRes("AutoTunePowerToggle"),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Bật hoặc tắt hiệu ứng Auto-Tune / đổi giọng trực tiếp cho micro"
+            };
+            _autoTuneToggle.Checked += (s, e) => { if (!_suppressAutoTuneEvents) SyncAutoTuneToEngineAndLabels(); };
+            _autoTuneToggle.Unchecked += (s, e) => { if (!_suppressAutoTuneEvents) SyncAutoTuneToEngineAndLabels(); };
+            Grid.SetColumn(_autoTuneToggle, 1);
+            header.Children.Add(_autoTuneToggle);
+
+            var liveStrip = new Grid
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 0, 12, 0)
+            };
+            liveStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            liveStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _autoTuneNoteText = new TextBlock
+            {
+                Text = "-- → --",
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 12,
+                Foreground = BrushRes("TextMuted"),
+                Width = 76,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0),
+                ToolTip = "Nốt giọng đầu vào → nốt mục tiêu sau xử lý"
+            };
+            Grid.SetColumn(_autoTuneNoteText, 0);
+            liveStrip.Children.Add(_autoTuneNoteText);
+
+            _autoTunePitchMeter = new PitchCorrectionMeter
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Độ kéo cao độ theo thời gian thực (trái: hạ nốt, phải: nâng nốt)"
+            };
+            Grid.SetColumn(_autoTunePitchMeter, 1);
+            liveStrip.Children.Add(_autoTunePitchMeter);
+
+            Grid.SetColumn(liveStrip, 2);
+            header.Children.Add(liveStrip);
+
+            _autoTuneExpandBtn = new Button
+            {
+                Content = "Thu gọn",
+                Style = StyleRes("TextActionButton"),
+                Padding = new Thickness(8, 3, 8, 3),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _autoTuneExpandBtn.Click += (s, e) =>
+            {
+                _autoTuneExpanded = !_autoTuneExpanded;
+                _autoTuneBody.Visibility = _autoTuneExpanded ? Visibility.Visible : Visibility.Collapsed;
+                _autoTuneExpandBtn.Content = _autoTuneExpanded ? "Thu gọn" : "Chỉnh Auto-Tune";
+            };
+            Grid.SetColumn(_autoTuneExpandBtn, 3);
+            header.Children.Add(_autoTuneExpandBtn);
+
+            root.Children.Add(header);
+
+            var body = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            _autoTuneBody = body;
+
+            var presetRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            presetRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            presetRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var presetLbl = new TextBlock
+            {
+                Text = "Chế độ nhanh",
+                FontSize = 11.5,
+                Foreground = BrushRes("TextMuted"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            Grid.SetColumn(presetLbl, 0);
+            presetRow.Children.Add(presetLbl);
+
+            var presetBar = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _autoTunePresetBtns.Clear();
+            AddAutoTunePresetButton(presetBar, "Tự nhiên", 35, 75, 45, 0, 0, 100);
+            AddAutoTunePresetButton(presetBar, "Pop / Hát", 15, 95, 20, 0, 0, 100);
+            AddAutoTunePresetButton(presetBar, "Rap / Robot", 0, 100, 0, 0, 0, 100);
+            AddAutoTunePresetButton(presetBar, "Giọng nữ", 35, 20, 70, 8, 20, 100);
+            AddAutoTunePresetButton(presetBar, "Nữ ngọt", 22, 65, 45, 10, 25, 100);
+            AddAutoTunePresetButton(presetBar, "Giọng trầm", 22, 80, 35, -4, -14, 100);
+            Grid.SetColumn(presetBar, 1);
+            presetRow.Children.Add(presetBar);
+            body.Children.Add(presetRow);
+
+            var row1 = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(96) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var keyPanel = new StackPanel();
+            keyPanel.Children.Add(new TextBlock { Text = "Tông (Key)", FontSize = 11.5, Foreground = BrushRes("TextMuted"), Margin = new Thickness(0, 0, 0, 4) });
+            _autoTuneKeyCombo = new ComboBox { Style = StyleRes("GraphiteComboBox"), Height = 30, ItemsSource = AutoTuneProcessor.KeyNames };
+            _autoTuneKeyCombo.SelectionChanged += (s, e) => { if (!_suppressAutoTuneEvents) SyncAutoTuneToEngineAndLabels(); };
+            keyPanel.Children.Add(_autoTuneKeyCombo);
+            Grid.SetColumn(keyPanel, 0);
+            row1.Children.Add(keyPanel);
+
+            var scalePanel = new StackPanel();
+            scalePanel.Children.Add(new TextBlock { Text = "Âm giai (Scale)", FontSize = 11.5, Foreground = BrushRes("TextMuted"), Margin = new Thickness(0, 0, 0, 4) });
+            _autoTuneScaleCombo = new ComboBox { Style = StyleRes("GraphiteComboBox"), Height = 30, ItemsSource = AutoTuneProcessor.ScaleNames };
+            _autoTuneScaleCombo.SelectionChanged += (s, e) => { if (!_suppressAutoTuneEvents) SyncAutoTuneToEngineAndLabels(); };
+            scalePanel.Children.Add(_autoTuneScaleCombo);
+            Grid.SetColumn(scalePanel, 2);
+            row1.Children.Add(scalePanel);
+
+            var transposeBlock = BuildAutoTuneSliderBlock(
+                "Dịch tông (Transpose)", -12, 12, 0, true,
+                "Nâng hoặc hạ cao độ giọng theo nửa cung (-12 đến +12). Nhấp đúp để đặt lại 0",
+                out _autoTuneTransposeSlider, out _autoTuneTransposeText);
+            _autoTuneTransposeSlider.IsSnapToTickEnabled = true;
+            _autoTuneTransposeSlider.TickFrequency = 1;
+            _autoTuneTransposeSlider.Margin = new Thickness(0, 4, 0, 0);
+            _autoTuneTransposeSlider.MouseDoubleClick += (s, e) => _autoTuneTransposeSlider.Value = 0;
+            Grid.SetColumn(transposeBlock, 4);
+            row1.Children.Add(transposeBlock);
+            body.Children.Add(row1);
+
+            var row2 = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var formantBlock = BuildAutoTuneSliderBlock(
+                "Âm sắc giọng (Formant)", -30, 35, 0, true,
+                "Chỉnh kích thước vòm họng độc lập với cao độ: +18% đến +25% cho chất giọng nữ thật (không bị ré sóc chuột), -10% đến -20% cho giọng trầm ấm. Nhấp đúp để đặt lại 0%",
+                out _autoTuneFormantSlider, out _autoTuneFormantText);
+            _autoTuneFormantSlider.MouseDoubleClick += (s, e) => _autoTuneFormantSlider.Value = 0;
+            Grid.SetColumn(formantBlock, 0);
+            row2.Children.Add(formantBlock);
+
+            var retuneBlock = BuildAutoTuneSliderBlock(
+                "Tốc độ bắt nốt (Retune)", 0, 100, 15, false,
+                "0 ms = bắt nốt tức thì kiểu Rap/Robot; 30-80 ms = mượt mà tự nhiên",
+                out _autoTuneRetuneSlider, out _autoTuneRetuneText);
+            Grid.SetColumn(retuneBlock, 2);
+            row2.Children.Add(retuneBlock);
+            body.Children.Add(row2);
+
+            var row3 = new Grid();
+            row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var amountBlock = BuildAutoTuneSliderBlock(
+                "Độ mạnh (Amount)", 0, 100, 95, false,
+                "Mức độ kéo giọng về đúng cao độ âm giai (giảm còn 10-25% khi nói chuyện giọng nữ tự nhiên, tăng 80-100% khi hát)",
+                out _autoTuneAmountSlider, out _autoTuneAmountText);
+            Grid.SetColumn(amountBlock, 0);
+            row3.Children.Add(amountBlock);
+
+            var humanizeBlock = BuildAutoTuneSliderBlock(
+                "Giữ rung (Humanize)", 0, 100, 20, false,
+                "Giữ lại độ rung tự nhiên khi nói hoặc ngân dài, tránh giọng bị cứng máy móc",
+                out _autoTuneHumanizeSlider, out _autoTuneHumanizeText);
+            Grid.SetColumn(humanizeBlock, 2);
+            row3.Children.Add(humanizeBlock);
+
+            var mixBlock = BuildAutoTuneSliderBlock(
+                "Hòa trộn (Mix)", 0, 100, 100, false,
+                "Tỉ lệ trộn giữa giọng gốc và giọng đã xử lý (100% = hoàn toàn giọng sau chỉnh)",
+                out _autoTuneMixSlider, out _autoTuneMixText);
+            Grid.SetColumn(mixBlock, 4);
+            row3.Children.Add(mixBlock);
+            body.Children.Add(row3);
+
+            root.Children.Add(body);
+            root.Children.Add(BuildMonitorStrip());
+            card.Child = root;
+            return card;
+        }
+
+        private Border BuildMonitorStrip()
+        {
+            var strip = new Border
+            {
+                BorderBrush = BrushRes("Hairline"),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 10, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _monitorToggle = new ToggleButton
+            {
+                Content = "Nghe thử giọng",
+                Style = StyleRes("MonitorPowerToggle"),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Phát lại trực tiếp giọng đã xử lý (Auto-Tune + lọc ồn) ra tai nghe/loa để nghe kết quả thực. Nên dùng tai nghe để tránh hú vọng."
+            };
+            _monitorToggle.Checked += OnMonitorToggleChanged;
+            _monitorToggle.Unchecked += OnMonitorToggleChanged;
+            Grid.SetColumn(_monitorToggle, 0);
+            grid.Children.Add(_monitorToggle);
+
+            _monitorDeviceCombo = new ComboBox
+            {
+                Style = StyleRes("GraphiteComboBox"),
+                Height = 28,
+                ItemTemplate = BuildDeviceComboTemplate(),
+                ToolTip = "Chọn tai nghe hoặc loa thật để nghe thử giọng trực tiếp"
+            };
+            _monitorDeviceCombo.SelectionChanged += OnMonitorDeviceSelectionChanged;
+            Grid.SetColumn(_monitorDeviceCombo, 2);
+            grid.Children.Add(_monitorDeviceCombo);
+
+            var volPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Âm lượng phát lại ra tai nghe (không ảnh hưởng âm lượng gửi đi Discord/Zalo)"
+            };
+            volPanel.Children.Add(new TextBlock
+            {
+                Text = "Loa thử",
+                FontSize = 11.5,
+                Foreground = BrushRes("TextMuted"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            });
+            _monitorVolSlider = new Slider
+            {
+                Style = StyleRes("MiniFader"),
+                Width = 88,
+                Minimum = 0,
+                Maximum = 150,
+                Value = 100,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _monitorVolSlider.ValueChanged += (s, e) =>
+            {
+                int val = (int)Math.Round(_monitorVolSlider.Value);
+                _monitorVolText.Text = val + "%";
+                _engine.MonitorVolume = val / 100f;
+                _settings.MonitorVolumePercent = val;
+            };
+            volPanel.Children.Add(_monitorVolSlider);
+            _monitorVolText = new TextBlock
+            {
+                Text = "100%",
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11.5,
+                Foreground = BrushRes("TextSecondary"),
+                Width = 36,
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            volPanel.Children.Add(_monitorVolText);
+            Grid.SetColumn(volPanel, 4);
+            grid.Children.Add(volPanel);
+
+            strip.Child = grid;
+            return strip;
+        }
+
+        private UIElement BuildAutoTuneSliderBlock(string label, double min, double max, double initial, bool bipolar, string tooltip, out Slider slider, out TextBlock valueText)
+        {
+            var panel = new StackPanel { ToolTip = tooltip };
+            var top = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            top.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                Foreground = BrushRes("TextMuted"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            valueText = new TextBlock
+            {
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11.5,
+                Foreground = BrushRes("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(valueText, 1);
+            top.Children.Add(valueText);
+            panel.Children.Add(top);
+
+            slider = new Slider
+            {
+                Style = StyleRes(bipolar ? "BipolarFader" : "MiniFader"),
+                Minimum = min,
+                Maximum = max,
+                Value = initial
+            };
+            slider.ValueChanged += (s, e) => { if (!_suppressAutoTuneEvents) SyncAutoTuneToEngineAndLabels(); };
+            panel.Children.Add(slider);
+            return panel;
+        }
+
+        private void AddAutoTunePresetButton(WrapPanel bar, string title, int retuneMs, int amount, int humanize, int transpose, int formant, int mix)
+        {
+            var btn = new Button
+            {
+                Content = title,
+                Style = StyleRes("PresetPillButton"),
+                Margin = new Thickness(0, 0, 6, 0),
+                Tag = new[] { retuneMs, amount, humanize, transpose, formant, mix }
+            };
+            btn.Click += (s, e) =>
+            {
+                _suppressAutoTuneEvents = true;
+                try
+                {
+                    _autoTuneToggle.IsChecked = true;
+                    _autoTuneRetuneSlider.Value = retuneMs;
+                    _autoTuneAmountSlider.Value = amount;
+                    _autoTuneHumanizeSlider.Value = humanize;
+                    _autoTuneTransposeSlider.Value = transpose;
+                    _autoTuneFormantSlider.Value = formant;
+                    _autoTuneMixSlider.Value = mix;
+                }
+                finally
+                {
+                    _suppressAutoTuneEvents = false;
+                }
+                SyncAutoTuneToEngineAndLabels();
+            };
+            _autoTunePresetBtns.Add(btn);
+            bar.Children.Add(btn);
+        }
+
+        private void UpdatePresetHighlights(int retune, int amount, int humanize, int transpose, int formant, int mix)
+        {
+            for (int i = 0; i < _autoTunePresetBtns.Count; i++)
+            {
+                var btn = _autoTunePresetBtns[i];
+                var p = btn.Tag as int[];
+                bool match = p != null && p[0] == retune && p[1] == amount && p[2] == humanize && p[3] == transpose && p[4] == formant && p[5] == mix;
+                if (match)
+                {
+                    btn.Background = new SolidColorBrush(Color.FromRgb(38, 46, 42));
+                    btn.BorderBrush = BrushRes("SignalGreen");
+                    btn.Foreground = BrushRes("TextPrimary");
+                }
+                else
+                {
+                    btn.ClearValue(Button.BackgroundProperty);
+                    btn.ClearValue(Button.BorderBrushProperty);
+                    btn.ClearValue(Button.ForegroundProperty);
+                }
+            }
+        }
+
         private Border BuildRoutingCard()
         {
             var card = new Border
@@ -918,14 +1439,14 @@ namespace MicMixer
                 BorderBrush = BrushRes("Hairline"),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(20, 16, 20, 16),
-                Margin = new Thickness(0, 12, 0, 0)
+                Padding = new Thickness(18, 12, 18, 12),
+                Margin = new Thickness(0, 10, 0, 0)
             };
 
             var stack = new StackPanel();
             var devTpl = BuildDeviceComboTemplate();
 
-            var head = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 6) };
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -1056,7 +1577,7 @@ namespace MicMixer
 
         private UIElement BuildTransportBar()
         {
-            var bar = new Grid { Height = 36, Margin = new Thickness(0, 16, 0, 0) };
+            var bar = new Grid { Height = 36, Margin = new Thickness(0, 12, 0, 0) };
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -1126,14 +1647,21 @@ namespace MicMixer
         {
             string prevRealId = preserveSelection ? (_realMicCombo.SelectedItem as AudioEndpointInfo)?.Id : _settings.LastRealMicId;
             string prevVirtId = preserveSelection ? (_virtualMicCombo.SelectedItem as AudioEndpointInfo)?.Id : _settings.LastVirtualMicId;
+            string prevMonitorId = preserveSelection ? (_monitorDeviceCombo?.SelectedItem as AudioEndpointInfo)?.Id : _settings.LastMonitorDeviceId;
 
             AudioDeviceManager.EnumerateDevices(out _renderDevices, out _captureDevices);
+            _monitorDevices = _renderDevices
+                .OrderBy(d => d.IsVirtualCable)
+                .ThenByDescending(d => d.IsDefault && !d.IsVirtualCable)
+                .ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
             _suppressSelectionEvents = true;
             try
             {
                 _virtualMicCombo.ItemsSource = _renderDevices;
                 _realMicCombo.ItemsSource = _captureDevices;
+                _monitorDeviceCombo.ItemsSource = _monitorDevices;
 
                 AudioEndpointInfo chosenVirt = null;
                 if (!string.IsNullOrEmpty(prevVirtId))
@@ -1151,6 +1679,17 @@ namespace MicMixer
                                  ?? _captureDevices.FirstOrDefault();
                 }
                 _realMicCombo.SelectedItem = chosenReal;
+
+                AudioEndpointInfo chosenMonitor = null;
+                if (!string.IsNullOrEmpty(prevMonitorId))
+                    chosenMonitor = _monitorDevices.FirstOrDefault(d => d.Id == prevMonitorId);
+                if (chosenMonitor == null || (chosenVirt != null && chosenMonitor.Id == chosenVirt.Id))
+                {
+                    chosenMonitor = _monitorDevices.FirstOrDefault(d => !d.IsVirtualCable && d.IsDefault && (chosenVirt == null || d.Id != chosenVirt.Id))
+                                    ?? _monitorDevices.FirstOrDefault(d => !d.IsVirtualCable && (chosenVirt == null || d.Id != chosenVirt.Id))
+                                    ?? _monitorDevices.FirstOrDefault();
+                }
+                _monitorDeviceCombo.SelectedItem = chosenMonitor;
             }
             finally
             {
@@ -1173,8 +1712,137 @@ namespace MicMixer
 
             if (_engine.IsRunning && !HasFeedbackConflict())
             {
+                bool keepMonitor = _monitorToggle != null && _monitorToggle.IsChecked == true;
                 StopMixer();
+                if (keepMonitor) SetMonitorToggleCheckedSilently(true);
                 StartMixer();
+            }
+            else if (_engine.IsMonitorPreview && realMic != null)
+            {
+                RestartMonitorPreviewIfActive();
+            }
+        }
+
+        private void OnMonitorDeviceSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressSelectionEvents) return;
+            var monDev = _monitorDeviceCombo.SelectedItem as AudioEndpointInfo;
+            if (monDev != null) _settings.LastMonitorDeviceId = monDev.Id;
+
+            if (_monitorToggle != null && _monitorToggle.IsChecked == true)
+            {
+                if (_engine.IsRunning)
+                {
+                    _engine.SetBroadcastMonitor(monDev != null, monDev?.Id);
+                    UpdateRunningVisualState(true);
+                }
+                else if (_engine.IsMonitorPreview)
+                {
+                    RestartMonitorPreviewIfActive();
+                }
+            }
+        }
+
+        private void SetMonitorToggleCheckedSilently(bool isChecked)
+        {
+            if (_monitorToggle == null) return;
+            _suppressMonitorToggleEvents = true;
+            try
+            {
+                _monitorToggle.IsChecked = isChecked;
+                _monitorToggle.Content = isChecked ? "Đang nghe thử" : "Nghe thử giọng";
+            }
+            finally
+            {
+                _suppressMonitorToggleEvents = false;
+            }
+            if (_trayToggleMonitorItem != null)
+                _trayToggleMonitorItem.Text = isChecked ? "Tắt nghe thử giọng" : "Bật nghe thử giọng";
+        }
+
+        private void OnMonitorToggleChanged(object sender, RoutedEventArgs e)
+        {
+            if (_suppressMonitorToggleEvents) return;
+            bool wantOn = _monitorToggle.IsChecked == true;
+            if (!wantOn)
+            {
+                _engine.StopMonitor();
+                SetMonitorToggleCheckedSilently(false);
+                UpdateRunningVisualState(_engine.IsRunning);
+                return;
+            }
+
+            var realMic = _realMicCombo.SelectedItem as AudioEndpointInfo;
+            var monDev = _monitorDeviceCombo.SelectedItem as AudioEndpointInfo;
+            var virtDev = _virtualMicCombo.SelectedItem as AudioEndpointInfo;
+
+            if (realMic == null)
+            {
+                SetMonitorToggleCheckedSilently(false);
+                MessageBox.Show(this, "Vui lòng chọn Micro đầu vào trước khi nghe thử giọng.", "Thiếu micro", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (monDev == null)
+            {
+                SetMonitorToggleCheckedSilently(false);
+                MessageBox.Show(this, "Vui lòng chọn tai nghe hoặc loa thật để nghe thử giọng.", "Thiếu loa nghe thử", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (virtDev != null && monDev.Id == virtDev.Id)
+            {
+                SetMonitorToggleCheckedSilently(false);
+                MessageBox.Show(this, "Thiết bị nghe thử đang trùng với Đầu ra mic ảo. Hãy chọn tai nghe hoặc loa thật của bạn để nghe thử.", "Trùng thiết bị đầu ra", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (!string.IsNullOrEmpty(monDev.PairedCaptureId) && monDev.PairedCaptureId == realMic.Id)
+            {
+                SetMonitorToggleCheckedSilently(false);
+                MessageBox.Show(this, "Thiết bị nghe thử và Micro đầu vào đang tạo vòng lặp mic ảo. Hãy chọn tai nghe hoặc loa thật.", "Tránh hú vọng", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                if (_engine.IsRunning)
+                    _engine.SetBroadcastMonitor(true, monDev.Id);
+                else
+                    _engine.StartMonitorPreview(realMic.Id, monDev.Id);
+
+                SetMonitorToggleCheckedSilently(true);
+                UpdateRunningVisualState(_engine.IsRunning);
+            }
+            catch (Exception ex)
+            {
+                _engine.StopMonitor();
+                SetMonitorToggleCheckedSilently(false);
+                UpdateRunningVisualState(_engine.IsRunning);
+                MessageBox.Show(this, "Không thể bật nghe thử giọng:\n\n" + ex.Message, "Lỗi nghe thử", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void RestartMonitorPreviewIfActive()
+        {
+            if (!_engine.IsMonitorPreview) return;
+            var realMic = _realMicCombo.SelectedItem as AudioEndpointInfo;
+            var monDev = _monitorDeviceCombo.SelectedItem as AudioEndpointInfo;
+            if (realMic == null || monDev == null)
+            {
+                _engine.StopMonitor();
+                SetMonitorToggleCheckedSilently(false);
+                UpdateRunningVisualState(false);
+                return;
+            }
+            try
+            {
+                _engine.StartMonitorPreview(realMic.Id, monDev.Id);
+                SetMonitorToggleCheckedSilently(true);
+                UpdateRunningVisualState(false);
+            }
+            catch
+            {
+                _engine.StopMonitor();
+                SetMonitorToggleCheckedSilently(false);
+                UpdateRunningVisualState(false);
             }
         }
 
@@ -1318,16 +1986,36 @@ namespace MicMixer
             string dst = ShortDeviceName((_virtualMicCombo?.SelectedItem as AudioEndpointInfo)?.PairedCaptureName
                                          ?? (_virtualMicCombo?.SelectedItem as AudioEndpointInfo)?.Name);
 
+            string atTag = _engine.AutoTuneEnabled ? " + Auto-Tune" : "";
+            if (_engine.IsMonitorPreview && !_engine.IsRunning)
+            {
+                string monName = ShortDeviceName((_monitorDeviceCombo?.SelectedItem as AudioEndpointInfo)?.Name);
+                _transportPatchText.Text = "Đang nghe thử thực: " + mic + atTag + "  →  " + monName + " (chưa phát vào mic ảo)";
+                _transportPatchText.Foreground = BrushRes("SignalAmber");
+                return;
+            }
+
             if (src == null)
             {
-                _transportPatchText.Text = _engine.IsRunning
-                    ? "Đang phát chỉ micro (" + mic + " → " + dst + ")"
-                    : "Chọn một ứng dụng bên trái rồi bắt đầu phát";
-                _transportPatchText.Foreground = BrushRes("TextMuted");
+                if (_engine.IsRunning)
+                {
+                    _transportPatchText.Text = "Đang phát micro" + atTag + " (" + mic + " → " + dst + ")";
+                    _transportPatchText.Foreground = BrushRes("TextSecondary");
+                }
+                else if (_engine.AutoTuneEnabled)
+                {
+                    _transportPatchText.Text = mic + " + Auto-Tune  →  " + dst + "  (có thể chọn thêm ứng dụng bên trái)";
+                    _transportPatchText.Foreground = BrushRes("TextMuted");
+                }
+                else
+                {
+                    _transportPatchText.Text = "Chọn một ứng dụng bên trái rồi bắt đầu phát";
+                    _transportPatchText.Foreground = BrushRes("TextMuted");
+                }
             }
             else
             {
-                _transportPatchText.Text = src + " + " + mic + "  →  " + dst;
+                _transportPatchText.Text = src + " + " + mic + atTag + "  →  " + dst;
                 _transportPatchText.Foreground = _engine.IsRunning ? BrushRes("TextSecondary") : BrushRes("TextMuted");
             }
         }
@@ -1366,11 +2054,11 @@ namespace MicMixer
 
             bool sysMode = _modeSystemRadio.IsChecked == true;
             var selectedPids = _allApps.Where(a => a.IsSelected).Select(a => a.RootPid).ToList();
-            if (!sysMode && selectedPids.Count == 0)
+            if (!sysMode && selectedPids.Count == 0 && !_engine.AutoTuneEnabled)
             {
                 MessageBox.Show(this,
-                    "Hãy chọn ít nhất một ứng dụng ở cột bên trái (ví dụ Google Chrome), hoặc chuyển sang chế độ Toàn máy.",
-                    "Chưa chọn ứng dụng", MessageBoxButton.OK, MessageBoxImage.Information);
+                    "Hãy chọn ít nhất một ứng dụng ở cột bên trái (ví dụ Google Chrome), chuyển sang chế độ Toàn máy, hoặc bật Auto-Tune để phát riêng micro.",
+                    "Chưa chọn nguồn âm", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
@@ -1384,13 +2072,21 @@ namespace MicMixer
 
             try
             {
+                bool enableMonitor = _monitorToggle != null && _monitorToggle.IsChecked == true;
+                var monDev = _monitorDeviceCombo?.SelectedItem as AudioEndpointInfo;
+                if (enableMonitor && (monDev == null || monDev.Id == virtMic.Id))
+                {
+                    enableMonitor = false;
+                    SetMonitorToggleCheckedSilently(false);
+                }
+
                 _engine.Start(new MixerConfig
                 {
                     VirtualMicRenderDeviceId = virtMic.Id,
                     RealMicCaptureDeviceId = realMic?.Id,
                     CaptureAllSystemAudio = sysMode,
                     TargetAppPids = selectedPids
-                });
+                }, enableMonitor, monDev?.Id);
                 UpdateRunningVisualState(true);
             }
             catch (Exception ex)
@@ -1403,11 +2099,14 @@ namespace MicMixer
         private void StopMixer()
         {
             _engine.Stop();
+            SetMonitorToggleCheckedSilently(false);
             UpdateRunningVisualState(false);
         }
 
         private void UpdateRunningVisualState(bool running)
         {
+            bool previewing = !running && _engine.IsMonitorPreview;
+            bool monActive = _engine.IsMonitorActive;
             if (running)
             {
                 _startStopBtn.Content = "Dừng phát";
@@ -1415,8 +2114,21 @@ namespace MicMixer
                 _startStopBtn.Foreground = new SolidColorBrush(Color.FromRgb(250, 250, 250));
                 _liveDot.Fill = BrushRes("SignalGreen");
                 _liveStatusText.Foreground = BrushRes("SignalGreen");
-                _liveStatusText.Text = (_engine.SampleRate / 1000.0).ToString("0.0") + " kHz";
+                _liveStatusText.Text = (_engine.SampleRate / 1000.0).ToString("0.0") + " kHz" + (monActive ? " · Nghe thử" : "");
                 if (_trayToggleRunItem != null) _trayToggleRunItem.Text = "Dừng phát";
+            }
+            else if (previewing)
+            {
+                _startStopBtn.Content = "Bắt đầu phát";
+                _startStopBtn.Background = new SolidColorBrush(Color.FromRgb(237, 237, 237));
+                _startStopBtn.Foreground = new SolidColorBrush(Color.FromRgb(20, 20, 21));
+                _liveDot.Fill = BrushRes("SignalAmber");
+                _liveStatusText.Foreground = BrushRes("SignalAmber");
+                _liveStatusText.Text = "Nghe thử · " + (_engine.SampleRate / 1000.0).ToString("0.0") + " kHz";
+                if (_trayToggleRunItem != null) _trayToggleRunItem.Text = "Bắt đầu phát";
+
+                _appMeter.Reset();
+                _duckText.Visibility = Visibility.Collapsed;
             }
             else
             {
@@ -1434,6 +2146,9 @@ namespace MicMixer
                 _masterPeakText.Text = "-∞ dB";
                 _duckText.Visibility = Visibility.Collapsed;
                 _clipText.Visibility = Visibility.Collapsed;
+                _autoTuneNoteText.Text = "-- → --";
+                _autoTuneNoteText.Foreground = BrushRes("TextMuted");
+                _autoTunePitchMeter.Reset();
             }
             UpdateTransportPatchSummary();
         }
@@ -1478,7 +2193,7 @@ namespace MicMixer
 
         private void OnMeterTick(object sender, EventArgs e)
         {
-            if (!_engine.IsRunning) return;
+            if (!_engine.IsRunning && !_engine.IsMonitorPreview) return;
             var st = _engine.GetStatus();
             _appMeter.SetLevel(st.AppMeter);
             _micMeter.SetLevel(st.MicMeter);
@@ -1488,6 +2203,19 @@ namespace MicMixer
             _masterPeakText.Text = peakDb <= -54.0 ? "-∞ dB" : string.Format("{0:0.0} dB", peakDb);
             _duckText.Visibility = st.IsDuckingActive ? Visibility.Visible : Visibility.Collapsed;
             _clipText.Visibility = st.IsClipping ? Visibility.Visible : Visibility.Collapsed;
+
+            if (st.AutoTuneEnabled && st.AutoTuneVoiced)
+            {
+                _autoTuneNoteText.Text = st.AutoTuneDetectedNote + " → " + st.AutoTuneTargetNote;
+                _autoTuneNoteText.Foreground = BrushRes("SignalGreen");
+                _autoTunePitchMeter.SetCorrection(st.AutoTuneCorrectionCents, true);
+            }
+            else
+            {
+                _autoTuneNoteText.Text = st.AutoTuneEnabled ? "Chờ giọng..." : "-- → --";
+                _autoTuneNoteText.Foreground = BrushRes("TextMuted");
+                _autoTunePitchMeter.SetCorrection(0f, false);
+            }
         }
 
         private async void OnTestVirtualMicClick(object sender, RoutedEventArgs e)
@@ -1497,7 +2225,7 @@ namespace MicMixer
             if (virtMic == null) return;
 
             bool wasRunning = _engine.IsRunning;
-            if (wasRunning) StopMixer();
+            if (wasRunning || _engine.IsMonitorPreview) StopMixer();
 
             _isTestingLoopback = true;
             _testMicBtn.IsEnabled = false;
@@ -1526,10 +2254,11 @@ namespace MicMixer
                 : "SteelSeries Sonar - Microphone hoặc CABLE Output (VB-Audio Virtual Cable)";
 
             string guide =
-                "Cách dùng nhanh (ví dụ phát nhạc YouTube khi đang đàm thoại):\n\n" +
-                "1. Chọn ứng dụng phát nhạc (như Google Chrome) ở cột Nguồn âm thanh bên trái. Nhạc vẫn phát bình thường ra loa hoặc tai nghe của bạn.\n\n" +
-                "2. Ở mục Định tuyến, kiểm tra Micro đầu vào là tai nghe/mic thật của bạn và Đầu ra mic ảo là cáp mic ảo.\n\n" +
-                "3. Bấm Bắt đầu phát, rồi trong Discord / Zalo / Messenger / Zoom / Google Meet chọn Micro là:\n" +
+                "Cách dùng nhanh (ví dụ phát nhạc YouTube hoặc chỉnh Auto-Tune / Giọng nữ khi đang đàm thoại):\n\n" +
+                "1. Chọn ứng dụng phát nhạc (như Google Chrome) ở cột Nguồn âm thanh bên trái — hoặc bật Auto-Tune để xử lý giọng trực tiếp.\n\n" +
+                "2. Ở mục Auto-Tune, chọn chế độ nhanh (Tự nhiên / Pop / Rap / Giọng nữ / Nữ ngọt / Giọng trầm), chỉnh Tông, Âm giai, Dịch tông, Âm sắc (Formant) và bật Nghe thử giọng để nghe trực tiếp qua tai nghe.\n\n" +
+                "3. Ở mục Định tuyến, kiểm tra Micro đầu vào là tai nghe/mic thật và Đầu ra mic ảo là cáp mic ảo.\n\n" +
+                "4. Bấm Bắt đầu phát, rồi trong Discord / Zalo / Messenger / Zoom / Google Meet chọn Micro là:\n" +
                 "   " + micToPick + "\n\n" +
                 "Mẹo chống vọng: Nếu gọi điện trên trình duyệt web (Meet, Messenger Web), hãy mở YouTube ở một trình duyệt khác để không thu nhầm giọng người đối thoại.";
 
@@ -1540,10 +2269,12 @@ namespace MicMixer
         {
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (!_engine.IsMonitorActive)
+                    SetMonitorToggleCheckedSilently(false);
+                if (!_engine.IsRunning && !_engine.IsMonitorPreview)
+                    UpdateRunningVisualState(false);
                 _transportPatchText.Text = msg;
                 _transportPatchText.Foreground = BrushRes("SignalRed");
-                if (!_engine.IsRunning)
-                    UpdateRunningVisualState(false);
             }));
         }
 
@@ -1580,6 +2311,18 @@ namespace MicMixer
                 _trayToggleMicMuteItem = new WinForms.ToolStripMenuItem("Tắt tiếng micro");
                 _trayToggleMicMuteItem.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() => OnToggleMicMute(null, null)));
 
+                _trayToggleAutoTuneItem = new WinForms.ToolStripMenuItem("Bật Auto-Tune");
+                _trayToggleAutoTuneItem.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_autoTuneToggle != null) _autoTuneToggle.IsChecked = !(_autoTuneToggle.IsChecked == true);
+                }));
+
+                _trayToggleMonitorItem = new WinForms.ToolStripMenuItem("Bật nghe thử giọng");
+                _trayToggleMonitorItem.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_monitorToggle != null) _monitorToggle.IsChecked = !(_monitorToggle.IsChecked == true);
+                }));
+
                 var exitItem = new WinForms.ToolStripMenuItem("Thoát");
                 exitItem.Click += (s, e) => Dispatcher.BeginInvoke(new Action(Close));
 
@@ -1588,6 +2331,8 @@ namespace MicMixer
                 menu.Items.Add(_trayToggleRunItem);
                 menu.Items.Add(_trayToggleAppMuteItem);
                 menu.Items.Add(_trayToggleMicMuteItem);
+                menu.Items.Add(_trayToggleAutoTuneItem);
+                menu.Items.Add(_trayToggleMonitorItem);
                 menu.Items.Add(new WinForms.ToolStripSeparator());
                 menu.Items.Add(exitItem);
 

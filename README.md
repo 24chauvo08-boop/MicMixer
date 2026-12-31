@@ -11,7 +11,9 @@
 - **Thu riêng theo từng ứng dụng (WASAPI Process Loopback):** Chỉ lấy âm thanh của ứng dụng bạn chọn (hỗ trợ chọn một hoặc nhiều ứng dụng cùng lúc, hoặc chế độ toàn bộ âm thanh máy), không làm mất tiếng trên loa/tai nghe của bạn và tránh vọng tiếng người đối thoại.
 - **Trộn trực tiếp độ trễ thấp:** Trộn âm thanh ứng dụng + Micro thật theo thời gian thực với bộ đệm chống trôi xung nhịp (ring buffer) và bộ giới hạn mềm (soft-clip limiter) chống rè tiếng.
 - **Bàn trộn trực quan:** Cần gạt âm lượng (0%–200%) kèm chỉ số dB, phím tắt tiếng nhanh (`M`) cho từng kênh, thanh đo LED chia vạch giữ đỉnh (peak-hold) và đồng hồ stereo `L / R` đầu ra tổng.
-- **Xử lý âm thanh thông minh:**
+- **Xử lý âm thanh & Auto-Tune thời gian thực:**
+  - **Auto-Tune & Giả giọng nữ (TD-PSOLA tách Cao độ / Formant):** Nhận diện cao độ bằng thuật toán YIN, chỉnh nốt theo 12 tông (Key) và 7 âm giai (Chromatic, Major, Minor, Harmonic Minor, Pentatonic, Blues), tách riêng **Dịch tông (Transpose)** với **Âm sắc vòm họng (Formant)** cùng EQ định hình chất giọng nữ để giữ giọng tự nhiên, không bị ré sóc chuột. Có sẵn các chế độ nhanh (`Tự nhiên`, `Pop / Hát`, `Rap / Robot`, `Giọng nữ`, `Nữ ngọt`, `Giọng trầm`) và thanh đo cao độ trực tiếp.
+  - **Nghe thử giọng thực (Live Voice Monitor):** Phát lại trực tiếp giọng sau khi xử lý ra tai nghe/loa thật ở độ trễ thấp (`20 ms`) kèm thanh âm lượng riêng (`Loa thử`), dùng được cả trước và trong khi phát vào Mic ảo.
   - **Tự giảm nhạc khi nói (Auto-Ducking):** Tự hạ nhạc khi bạn cất tiếng nói và tăng lại khi bạn dừng.
   - **Lọc tạp âm nền (Noise Gate):** Tự ngắt tiếng quạt / tiếng nền nhẹ khi bạn im lặng.
   - **Gộp mic mono:** Đảm bảo micro 1 kênh (tai nghe, soundcard) luôn phát đều cả 2 tai.

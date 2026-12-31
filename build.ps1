@@ -51,9 +51,11 @@ Write-Host "Building MicMixer.exe with $csc ..."
     /out:"$outExe" `
     "$src\WasapiInterop.cs" `
     "$src\RingBuffer.cs" `
+    "$src\AutoTuneProcessor.cs" `
     "$src\AudioDeviceManager.cs" `
     "$src\AudioMixerEngine.cs" `
     "$src\SegmentedMeter.cs" `
+    "$src\PitchCorrectionMeter.cs" `
     "$src\SettingsStore.cs" `
     "$src\MainWindow.cs" `
     "$src\Program.cs"

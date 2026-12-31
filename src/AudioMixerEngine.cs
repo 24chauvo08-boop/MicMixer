@@ -18,6 +18,8 @@ namespace MicMixer
     internal sealed class MixerStatusSnapshot
     {
         public bool IsRunning { get; set; }
+        public bool IsMonitorPreview { get; set; }
+        public bool IsMonitorActive { get; set; }
         public int SampleRate { get; set; }
         public float AppMeter { get; set; }
         public float MicMeter { get; set; }
@@ -27,6 +29,12 @@ namespace MicMixer
         public bool IsDuckingActive { get; set; }
         public bool IsClipping { get; set; }
         public int ActiveAppStreamCount { get; set; }
+        public bool AutoTuneEnabled { get; set; }
+        public bool AutoTuneVoiced { get; set; }
+        public string AutoTuneDetectedNote { get; set; }
+        public string AutoTuneTargetNote { get; set; }
+        public float AutoTuneDetuneCents { get; set; }
+        public float AutoTuneCorrectionCents { get; set; }
     }
 
     internal sealed class AudioMixerEngine : IDisposable
@@ -325,6 +333,215 @@ namespace MicMixer
             public void Dispose() => Stop();
         }
 
+        private sealed class MonitorRenderStream : IDisposable
+        {
+            public readonly string DeviceId;
+            public readonly StereoFloatRingBuffer Ring;
+
+            private readonly int _sampleRate;
+            private readonly Func<float> _getVolume;
+            private readonly Action<string> _onError;
+            private volatile bool _stopRequested;
+            private Thread _thread;
+
+            public MonitorRenderStream(string deviceId, int sampleRate, Func<float> getVolume, Action<string> onError)
+            {
+                DeviceId = deviceId;
+                _sampleRate = sampleRate;
+                _getVolume = getVolume;
+                _onError = onError;
+                Ring = new StereoFloatRingBuffer(sampleRate, capacityMs: 160, maxBufferedMs: 48, targetBufferedMs: 16);
+            }
+
+            public void Start()
+            {
+                _stopRequested = false;
+                _thread = new Thread(RunLoop)
+                {
+                    Name = "VoiceMonitorRender",
+                    IsBackground = true
+                };
+                _thread.SetApartmentState(ApartmentState.MTA);
+                _thread.Start();
+            }
+
+            public void Stop()
+            {
+                _stopRequested = true;
+                var t = _thread;
+                if (t != null && t.IsAlive && t != Thread.CurrentThread)
+                {
+                    t.Join(1200);
+                }
+            }
+
+            private void RunLoop()
+            {
+                uint taskIdx = 0;
+                IntPtr avrtHandle = NativeMethods.AvSetMmThreadCharacteristicsW("Pro Audio", out taskIdx);
+                IMMDeviceEnumerator enumerator = null;
+                IMMDevice device = null;
+                IAudioClient audioClient = null;
+                IAudioRenderClient renderClient = null;
+                IntPtr hEvent = IntPtr.Zero;
+
+                try
+                {
+                    enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+                    if (enumerator.GetDevice(DeviceId, out device) != 0 || device == null)
+                    {
+                        _onError?.Invoke("Không tìm thấy thiết bị tai nghe/loa nghe thử.");
+                        return;
+                    }
+
+                    Guid iidAC = typeof(IAudioClient).GUID;
+                    object acObj;
+                    if (device.Activate(ref iidAC, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out acObj) != 0 || acObj == null)
+                    {
+                        _onError?.Invoke("Không thể kích hoạt thiết bị nghe thử.");
+                        return;
+                    }
+                    audioClient = (IAudioClient)acObj;
+
+                    var outWfx = new WAVEFORMATEX
+                    {
+                        wFormatTag = WasapiConstants.WAVE_FORMAT_IEEE_FLOAT,
+                        nChannels = 2,
+                        nSamplesPerSec = (uint)_sampleRate,
+                        wBitsPerSample = 32,
+                        nBlockAlign = 8,
+                        nAvgBytesPerSec = (uint)(_sampleRate * 8),
+                        cbSize = 0
+                    };
+
+                    IntPtr pFmt = Marshal.AllocCoTaskMem(Marshal.SizeOf(outWfx));
+                    bool useEvent = false;
+                    int hrInit;
+                    try
+                    {
+                        Marshal.StructureToPtr(outWfx, pFmt, false);
+                        uint flags = WasapiConstants.AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                                     WasapiConstants.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                     WasapiConstants.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        hrInit = audioClient.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, 200000, 0, pFmt, IntPtr.Zero);
+                        if (hrInit == 0)
+                        {
+                            hEvent = NativeMethods.CreateEvent(IntPtr.Zero, false, false, null);
+                            if (hEvent != IntPtr.Zero && audioClient.SetEventHandle(hEvent) == 0)
+                                useEvent = true;
+                        }
+                        else
+                        {
+                            uint fallbackFlags = WasapiConstants.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                                 WasapiConstants.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                            hrInit = audioClient.Initialize(AUDCLNT_SHAREMODE.SHARED, fallbackFlags, 200000, 0, pFmt, IntPtr.Zero);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeCoTaskMem(pFmt);
+                    }
+
+                    if (hrInit != 0)
+                    {
+                        _onError?.Invoke("Không thể khởi tạo thiết bị nghe thử (0x" + hrInit.ToString("X8") + ").");
+                        return;
+                    }
+
+                    Guid iidRC = typeof(IAudioRenderClient).GUID;
+                    object rcObj;
+                    if (audioClient.GetService(ref iidRC, out rcObj) != 0 || rcObj == null)
+                    {
+                        _onError?.Invoke("Không lấy được dịch vụ phát nghe thử.");
+                        return;
+                    }
+                    renderClient = (IAudioRenderClient)rcObj;
+
+                    uint bufferFrames;
+                    audioClient.GetBufferSize(out bufferFrames);
+                    IntPtr initPtr;
+                    if (renderClient.GetBuffer(bufferFrames, out initPtr) == 0)
+                        renderClient.ReleaseBuffer(bufferFrames, WasapiConstants.AUDCLNT_BUFFERFLAGS_SILENT);
+
+                    if (audioClient.Start() != 0)
+                    {
+                        _onError?.Invoke("Không thể bắt đầu phát nghe thử.");
+                        return;
+                    }
+
+                    float[] buf = new float[bufferFrames * 2];
+                    float smoothedVol = Math.Max(0f, Math.Min(1.5f, _getVolume()));
+                    float smoothCoeff = 1f - (float)Math.Exp(-1.0 / (_sampleRate * 0.010));
+
+                    while (!_stopRequested)
+                    {
+                        if (useEvent)
+                            NativeMethods.WaitForSingleObject(hEvent, 15);
+                        else
+                            Thread.Sleep(5);
+
+                        if (_stopRequested) break;
+
+                        uint padding;
+                        int hrPad = audioClient.GetCurrentPadding(out padding);
+                        if (hrPad != 0)
+                        {
+                            if (hrPad == WasapiConstants.AUDCLNT_E_DEVICE_INVALIDATED)
+                                _onError?.Invoke("Thiết bị nghe thử đã bị ngắt kết nối.");
+                            break;
+                        }
+
+                        uint availFrames = bufferFrames - padding;
+                        if (availFrames == 0) continue;
+
+                        int sampleCount = (int)availFrames * 2;
+                        if (buf.Length < sampleCount) buf = new float[sampleCount];
+
+                        Ring.ReadStereo(buf, sampleCount);
+
+                        float targetVol = Math.Max(0f, Math.Min(1.5f, _getVolume()));
+                        for (int f = 0; f < availFrames; f++)
+                        {
+                            smoothedVol += (targetVol - smoothedVol) * smoothCoeff;
+                            int idx = f * 2;
+                            buf[idx] = SoftClip(buf[idx] * smoothedVol);
+                            buf[idx + 1] = SoftClip(buf[idx + 1] * smoothedVol);
+                        }
+
+                        IntPtr dstPtr;
+                        int hrBuf = renderClient.GetBuffer(availFrames, out dstPtr);
+                        if (hrBuf == 0)
+                        {
+                            Marshal.Copy(buf, 0, dstPtr, sampleCount);
+                            renderClient.ReleaseBuffer(availFrames, 0);
+                        }
+                        else if (hrBuf == WasapiConstants.AUDCLNT_E_DEVICE_INVALIDATED)
+                        {
+                            break;
+                        }
+                    }
+
+                    audioClient.Stop();
+                }
+                catch (Exception ex)
+                {
+                    if (!_stopRequested)
+                        _onError?.Invoke("Lỗi luồng nghe thử: " + ex.Message);
+                }
+                finally
+                {
+                    if (renderClient != null) try { Marshal.ReleaseComObject(renderClient); } catch { }
+                    if (audioClient != null) try { Marshal.ReleaseComObject(audioClient); } catch { }
+                    if (device != null) try { Marshal.ReleaseComObject(device); } catch { }
+                    if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
+                    if (hEvent != IntPtr.Zero) NativeMethods.CloseHandle(hEvent);
+                    if (avrtHandle != IntPtr.Zero) NativeMethods.AvRevertMmThreadCharacteristics(avrtHandle);
+                }
+            }
+
+            public void Dispose() => Stop();
+        }
+
         public volatile float AppVolume = 0.85f;
         public volatile float MicVolume = 1.00f;
         public volatile bool AppMuted = false;
@@ -333,11 +550,26 @@ namespace MicMixer
         public volatile bool NoiseGateEnabled = false;
         public volatile bool ForceMonoMic = true;
 
+        public volatile bool AutoTuneEnabled = false;
+        public volatile int AutoTuneKey = 0;
+        public volatile int AutoTuneScale = 0;
+        public volatile float AutoTuneRetuneMs = 15f;
+        public volatile float AutoTuneAmount = 0.95f;
+        public volatile float AutoTuneHumanize = 0.20f;
+        public volatile int AutoTuneTransposeSemitones = 0;
+        public volatile float AutoTuneFormantShift = 0f;
+        public volatile float AutoTuneMix = 1.0f;
+        public volatile float MonitorVolume = 1.0f;
+
         public event Action<string> StatusError;
         public event Action<uint> TargetAppExited;
 
+        private volatile AutoTuneProcessor _autoTune;
         private volatile bool _isRunning;
+        private volatile bool _isMonitorPreview;
         private volatile bool _stopRequested;
+        private readonly object _monitorLock = new object();
+        private volatile MonitorRenderStream _monitorStream;
         private int _sampleRate = 48000;
 
         private volatile float _appMeter;
@@ -357,15 +589,22 @@ namespace MicMixer
         private MixerConfig _activeConfig;
 
         public bool IsRunning => _isRunning;
+        public bool IsMonitorPreview => _isMonitorPreview;
+        public bool IsMonitorActive => _isMonitorPreview || (_isRunning && _monitorStream != null);
         public int SampleRate => _sampleRate;
 
         public MixerStatusSnapshot GetStatus()
         {
             int appCount;
             lock (_appStreamsLock) appCount = _appStreams.Count;
+            var autoTune = _autoTune;
+            bool audioLive = _isRunning || _isMonitorPreview;
+            bool atVoiced = autoTune != null && AutoTuneEnabled && audioLive && autoTune.IsVoiced;
             return new MixerStatusSnapshot
             {
                 IsRunning = _isRunning,
+                IsMonitorPreview = _isMonitorPreview,
+                IsMonitorActive = IsMonitorActive,
                 SampleRate = _sampleRate,
                 AppMeter = _appMeter,
                 MicMeter = _micMeter,
@@ -374,13 +613,19 @@ namespace MicMixer
                 OutputMeterR = _outMeterR,
                 IsDuckingActive = _isDuckingActive,
                 IsClipping = _isClipping,
-                ActiveAppStreamCount = appCount
+                ActiveAppStreamCount = appCount,
+                AutoTuneEnabled = AutoTuneEnabled,
+                AutoTuneVoiced = atVoiced,
+                AutoTuneDetectedNote = atVoiced ? AutoTuneProcessor.FormatMidiNote(autoTune.DetectedMidiNote) : "--",
+                AutoTuneTargetNote = atVoiced ? AutoTuneProcessor.FormatMidiNote(autoTune.TargetMidiNote) : "--",
+                AutoTuneDetuneCents = atVoiced ? autoTune.DetuneCents : 0f,
+                AutoTuneCorrectionCents = atVoiced ? autoTune.CorrectionCents : 0f
             };
         }
 
-        public void Start(MixerConfig config)
+        public void Start(MixerConfig config, bool enableMonitor = false, string monitorRenderDeviceId = null)
         {
-            if (_isRunning) Stop();
+            if (_isRunning || _isMonitorPreview) Stop();
             if (config == null || string.IsNullOrEmpty(config.VirtualMicRenderDeviceId))
                 throw new InvalidOperationException("Chưa chọn thiết bị đầu ra Mic ảo.");
 
@@ -426,6 +671,90 @@ namespace MicMixer
             }
 
             _isRunning = true;
+            if (enableMonitor && !string.IsNullOrEmpty(monitorRenderDeviceId))
+            {
+                SetBroadcastMonitor(true, monitorRenderDeviceId);
+            }
+        }
+
+        public void SetBroadcastMonitor(bool enabled, string monitorRenderDeviceId)
+        {
+            lock (_monitorLock)
+            {
+                var existing = _monitorStream;
+                _monitorStream = null;
+                if (existing != null)
+                {
+                    try { existing.Stop(); } catch { }
+                }
+
+                if (enabled && _isRunning && !string.IsNullOrEmpty(monitorRenderDeviceId))
+                {
+                    var stream = new MonitorRenderStream(
+                        monitorRenderDeviceId,
+                        _sampleRate,
+                        () => MonitorVolume,
+                        msg => StatusError?.Invoke(msg));
+                    _monitorStream = stream;
+                    stream.Start();
+                }
+            }
+        }
+
+        public void StartMonitorPreview(string realMicCaptureDeviceId, string monitorRenderDeviceId)
+        {
+            if (_isRunning)
+            {
+                SetBroadcastMonitor(true, monitorRenderDeviceId);
+                return;
+            }
+            if (_isMonitorPreview) Stop();
+
+            if (string.IsNullOrEmpty(realMicCaptureDeviceId))
+                throw new InvalidOperationException("Chưa chọn Micro đầu vào để nghe thử.");
+            if (string.IsNullOrEmpty(monitorRenderDeviceId))
+                throw new InvalidOperationException("Chưa chọn loa hoặc tai nghe để phát lại nghe thử.");
+
+            _stopRequested = false;
+            _appMeter = 0;
+            _micMeter = 0;
+            _outMeter = 0;
+            _outMeterL = 0;
+            _outMeterR = 0;
+            _isDuckingActive = false;
+            _isClipping = false;
+
+            var readyEvent = new ManualResetEventSlim(false);
+            string startupError = null;
+
+            _renderThread = new Thread(() => MonitorPreviewLoop(realMicCaptureDeviceId, monitorRenderDeviceId, readyEvent, err => startupError = err))
+            {
+                Name = "VoicePreviewRender",
+                IsBackground = true
+            };
+            _renderThread.SetApartmentState(ApartmentState.MTA);
+            _renderThread.Start();
+
+            if (!readyEvent.Wait(4000))
+            {
+                Stop();
+                throw new TimeoutException("Hết thời gian chờ khởi động phát lại nghe thử.");
+            }
+            readyEvent.Dispose();
+
+            if (!string.IsNullOrEmpty(startupError))
+            {
+                Stop();
+                throw new InvalidOperationException(startupError);
+            }
+
+            _isMonitorPreview = true;
+        }
+
+        public void StopMonitor()
+        {
+            if (_isMonitorPreview) Stop();
+            else SetBroadcastMonitor(false, null);
         }
 
         public void UpdateTargetApps(bool captureAllSystem, IEnumerable<uint> targetPids)
@@ -509,6 +838,17 @@ namespace MicMixer
         {
             _stopRequested = true;
             _isRunning = false;
+            _isMonitorPreview = false;
+
+            lock (_monitorLock)
+            {
+                var existing = _monitorStream;
+                _monitorStream = null;
+                if (existing != null)
+                {
+                    try { existing.Stop(); } catch { }
+                }
+            }
 
             List<AppLoopbackStream> streamsToStop;
             lock (_appStreamsLock)
@@ -656,6 +996,8 @@ namespace MicMixer
                 }
 
                 _micRing = new StereoFloatRingBuffer(rate, capacityMs: 220, maxBufferedMs: 70, targetBufferedMs: 25);
+                var autoTune = new AutoTuneProcessor(rate);
+                _autoTune = autoTune;
                 if (!string.IsNullOrEmpty(config.RealMicCaptureDeviceId))
                 {
                     string micId = config.RealMicCaptureDeviceId;
@@ -711,6 +1053,7 @@ namespace MicMixer
                 float[] appTempBuf = new float[bufferFrames * 2];
                 float[] micBuf = new float[bufferFrames * 2];
                 float[] outBuf = new float[bufferFrames * 2];
+                float[] monitorBuf = new float[bufferFrames * 2];
 
                 float curAppGain = AppMuted ? 0f : AppVolume;
                 float curMicGain = MicMuted ? 0f : MicVolume;
@@ -762,6 +1105,7 @@ namespace MicMixer
                         appTempBuf = new float[sampleCount];
                         micBuf = new float[sampleCount];
                         outBuf = new float[sampleCount];
+                        monitorBuf = new float[sampleCount];
                     }
 
                     Array.Clear(appSumBuf, 0, sampleCount);
@@ -786,6 +1130,16 @@ namespace MicMixer
                     float baseMicTarget = MicMuted ? 0f : Math.Max(0f, Math.Min(2.0f, MicVolume));
                     bool useGate = NoiseGateEnabled;
                     bool useDuck = AutoDuckEnabled && !MicMuted;
+
+                    autoTune.Enabled = AutoTuneEnabled && !MicMuted;
+                    autoTune.Key = AutoTuneKey;
+                    autoTune.ScaleIndex = AutoTuneScale;
+                    autoTune.RetuneMs = AutoTuneRetuneMs;
+                    autoTune.Amount = AutoTuneAmount;
+                    autoTune.Humanize = AutoTuneHumanize;
+                    autoTune.TransposeSemitones = AutoTuneTransposeSemitones;
+                    autoTune.FormantShift = AutoTuneFormantShift;
+                    autoTune.Mix = AutoTuneMix;
 
                     float blockAppPeak = 0f;
                     float blockMicPeak = 0f;
@@ -832,6 +1186,18 @@ namespace MicMixer
                         else
                         {
                             gateGain = 1f;
+                        }
+
+                        autoTune.ProcessSample(ref mL, ref mR);
+                        if (MicMuted)
+                        {
+                            monitorBuf[iL] = 0f;
+                            monitorBuf[iR] = 0f;
+                        }
+                        else
+                        {
+                            monitorBuf[iL] = mL;
+                            monitorBuf[iR] = mR;
                         }
 
                         curMicGain += (baseMicTarget - curMicGain) * gainSmoothCoeff;
@@ -894,6 +1260,10 @@ namespace MicMixer
                         break;
                     }
 
+                    var mon = _monitorStream;
+                    if (mon != null)
+                        mon.Ring.WriteStereo(monitorBuf, 0, sampleCount);
+
                     smoothAppPeak = blockAppPeak > smoothAppPeak ? blockAppPeak : (smoothAppPeak * 0.84f + blockAppPeak * 0.16f);
                     smoothMicPeak = blockMicPeak > smoothMicPeak ? blockMicPeak : (smoothMicPeak * 0.84f + blockMicPeak * 0.16f);
                     smoothOutPeakL = blockOutPeakL > smoothOutPeakL ? blockOutPeakL : (smoothOutPeakL * 0.84f + blockOutPeakL * 0.16f);
@@ -924,11 +1294,308 @@ namespace MicMixer
             }
             finally
             {
+                _autoTune = null;
                 if (renderSvc != null) try { Marshal.ReleaseComObject(renderSvc); } catch { }
                 if (renderClient != null) try { Marshal.ReleaseComObject(renderClient); } catch { }
                 if (renderDev != null) try { Marshal.ReleaseComObject(renderDev); } catch { }
                 if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
                 if (hRenderEvent != IntPtr.Zero) NativeMethods.CloseHandle(hRenderEvent);
+                if (avrtHandle != IntPtr.Zero) NativeMethods.AvRevertMmThreadCharacteristics(avrtHandle);
+                NativeMethods.timeEndPeriod(1);
+            }
+        }
+
+        private void MonitorPreviewLoop(string realMicDeviceId, string monitorRenderDeviceId, ManualResetEventSlim readyEvent, Action<string> reportStartupError)
+        {
+            NativeMethods.timeBeginPeriod(1);
+            uint taskIdx = 0;
+            IntPtr avrtHandle = NativeMethods.AvSetMmThreadCharacteristicsW("Pro Audio", out taskIdx);
+
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice device = null;
+            IAudioClient audioClient = null;
+            IAudioRenderClient renderClient = null;
+            IntPtr hEvent = IntPtr.Zero;
+
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+                if (enumerator.GetDevice(monitorRenderDeviceId, out device) != 0 || device == null)
+                {
+                    reportStartupError("Không tìm thấy thiết bị tai nghe/loa nghe thử đã chọn.");
+                    readyEvent.Set();
+                    return;
+                }
+
+                Guid iidAC = typeof(IAudioClient).GUID;
+                object acObj;
+                int hrAct = device.Activate(ref iidAC, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out acObj);
+                if (hrAct != 0 || acObj == null)
+                {
+                    reportStartupError("Không thể kích hoạt thiết bị nghe thử (0x" + hrAct.ToString("X8") + ").");
+                    readyEvent.Set();
+                    return;
+                }
+                audioClient = (IAudioClient)acObj;
+
+                IntPtr pMixFmt;
+                if (audioClient.GetMixFormat(out pMixFmt) != 0 || pMixFmt == IntPtr.Zero)
+                {
+                    reportStartupError("Không đọc được định dạng âm thanh thiết bị nghe thử.");
+                    readyEvent.Set();
+                    return;
+                }
+                var nativeWfx = Marshal.PtrToStructure<WAVEFORMATEX>(pMixFmt);
+                Marshal.FreeCoTaskMem(pMixFmt);
+                int rate = (int)nativeWfx.nSamplesPerSec;
+                if (rate < 8000 || rate > 192000) rate = 48000;
+                _sampleRate = rate;
+
+                var outWfx = new WAVEFORMATEX
+                {
+                    wFormatTag = WasapiConstants.WAVE_FORMAT_IEEE_FLOAT,
+                    nChannels = 2,
+                    nSamplesPerSec = (uint)rate,
+                    wBitsPerSample = 32,
+                    nBlockAlign = 8,
+                    nAvgBytesPerSec = (uint)(rate * 8),
+                    cbSize = 0
+                };
+
+                IntPtr pOutWfx = Marshal.AllocCoTaskMem(Marshal.SizeOf(outWfx));
+                bool useEvent = false;
+                int hrInit;
+                try
+                {
+                    Marshal.StructureToPtr(outWfx, pOutWfx, false);
+                    uint flags = WasapiConstants.AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                                 WasapiConstants.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                 WasapiConstants.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    hrInit = audioClient.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, 200000, 0, pOutWfx, IntPtr.Zero);
+                    if (hrInit == 0)
+                    {
+                        hEvent = NativeMethods.CreateEvent(IntPtr.Zero, false, false, null);
+                        if (hEvent != IntPtr.Zero && audioClient.SetEventHandle(hEvent) == 0)
+                            useEvent = true;
+                    }
+                    else
+                    {
+                        uint fallbackFlags = WasapiConstants.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                             WasapiConstants.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        hrInit = audioClient.Initialize(AUDCLNT_SHAREMODE.SHARED, fallbackFlags, 200000, 0, pOutWfx, IntPtr.Zero);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(pOutWfx);
+                }
+
+                if (hrInit != 0)
+                {
+                    reportStartupError("Không thể khởi tạo thiết bị nghe thử (0x" + hrInit.ToString("X8") + ").");
+                    readyEvent.Set();
+                    return;
+                }
+
+                Guid iidRC = typeof(IAudioRenderClient).GUID;
+                object rcObj;
+                int hrSvc = audioClient.GetService(ref iidRC, out rcObj);
+                if (hrSvc != 0 || rcObj == null)
+                {
+                    reportStartupError("Không lấy được dịch vụ phát nghe thử (0x" + hrSvc.ToString("X8") + ").");
+                    readyEvent.Set();
+                    return;
+                }
+                renderClient = (IAudioRenderClient)rcObj;
+
+                uint bufferFrames;
+                audioClient.GetBufferSize(out bufferFrames);
+                IntPtr initPtr;
+                if (renderClient.GetBuffer(bufferFrames, out initPtr) == 0)
+                    renderClient.ReleaseBuffer(bufferFrames, WasapiConstants.AUDCLNT_BUFFERFLAGS_SILENT);
+
+                _micRing = new StereoFloatRingBuffer(rate, capacityMs: 160, maxBufferedMs: 48, targetBufferedMs: 16);
+                var autoTune = new AutoTuneProcessor(rate);
+                _autoTune = autoTune;
+
+                _micThread = new Thread(() => MicCaptureLoop(realMicDeviceId, rate))
+                {
+                    Name = "RealMicCapturePreview",
+                    IsBackground = true
+                };
+                _micThread.SetApartmentState(ApartmentState.MTA);
+                _micThread.Start();
+
+                int hrStart = audioClient.Start();
+                if (hrStart != 0)
+                {
+                    reportStartupError("Không thể bắt đầu phát nghe thử (0x" + hrStart.ToString("X8") + ").");
+                    readyEvent.Set();
+                    return;
+                }
+                readyEvent.Set();
+
+                float[] micBuf = new float[bufferFrames * 2];
+                float[] outBuf = new float[bufferFrames * 2];
+                float smoothedVol = MicMuted ? 0f : Math.Max(0f, Math.Min(1.5f, MonitorVolume));
+                float smoothCoeff = 1f - (float)Math.Exp(-1.0 / (rate * 0.010));
+                bool gateOpen = false;
+                int gateHoldSamples = 0;
+                int gateHoldMax = (int)(rate * 0.22);
+                float gateGain = 1f;
+                float gateAttack = 1f - (float)Math.Exp(-1.0 / (rate * 0.004));
+                float gateRelease = 1f - (float)Math.Exp(-1.0 / (rate * 0.120));
+                float smoothMicPeak = 0f;
+                float smoothOutPeakL = 0f;
+                float smoothOutPeakR = 0f;
+
+                while (!_stopRequested)
+                {
+                    if (useEvent)
+                        NativeMethods.WaitForSingleObject(hEvent, 15);
+                    else
+                        Thread.Sleep(5);
+
+                    if (_stopRequested) break;
+
+                    uint padding;
+                    int hrPad = audioClient.GetCurrentPadding(out padding);
+                    if (hrPad != 0)
+                    {
+                        if (hrPad == WasapiConstants.AUDCLNT_E_DEVICE_INVALIDATED)
+                            StatusError?.Invoke("Thiết bị tai nghe/loa nghe thử đã bị ngắt kết nối.");
+                        break;
+                    }
+
+                    uint availFrames = bufferFrames - padding;
+                    if (availFrames == 0) continue;
+
+                    int sampleCount = (int)availFrames * 2;
+                    if (outBuf.Length < sampleCount)
+                    {
+                        micBuf = new float[sampleCount];
+                        outBuf = new float[sampleCount];
+                    }
+
+                    _micRing.ReadStereo(micBuf, sampleCount);
+
+                    bool useGate = NoiseGateEnabled;
+                    float targetVol = MicMuted ? 0f : Math.Max(0f, Math.Min(1.5f, MonitorVolume));
+                    autoTune.Enabled = AutoTuneEnabled && !MicMuted;
+                    autoTune.Key = AutoTuneKey;
+                    autoTune.ScaleIndex = AutoTuneScale;
+                    autoTune.RetuneMs = AutoTuneRetuneMs;
+                    autoTune.Amount = AutoTuneAmount;
+                    autoTune.Humanize = AutoTuneHumanize;
+                    autoTune.TransposeSemitones = AutoTuneTransposeSemitones;
+                    autoTune.FormantShift = AutoTuneFormantShift;
+                    autoTune.Mix = AutoTuneMix;
+
+                    float blockMicPeak = 0f;
+                    float blockOutPeakL = 0f;
+                    float blockOutPeakR = 0f;
+                    bool clipped = false;
+
+                    for (int f = 0; f < availFrames; f++)
+                    {
+                        int iL = f * 2;
+                        int iR = iL + 1;
+                        float mL = micBuf[iL];
+                        float mR = micBuf[iR];
+                        float mAbs = Math.Max(Math.Abs(mL), Math.Abs(mR));
+
+                        if (useGate)
+                        {
+                            if (mAbs >= 0.014f)
+                            {
+                                gateOpen = true;
+                                gateHoldSamples = gateHoldMax;
+                            }
+                            else if (gateOpen)
+                            {
+                                if (mAbs >= 0.008f) gateHoldSamples = gateHoldMax;
+                                else if (gateHoldSamples > 0) gateHoldSamples--;
+                                else gateOpen = false;
+                            }
+                            float gateTarget = gateOpen ? 1f : 0f;
+                            gateGain += (gateTarget - gateGain) * (gateOpen ? gateAttack : gateRelease);
+                            mL *= gateGain;
+                            mR *= gateGain;
+                        }
+                        else
+                        {
+                            gateGain = 1f;
+                        }
+
+                        autoTune.ProcessSample(ref mL, ref mR);
+
+                        smoothedVol += (targetVol - smoothedVol) * smoothCoeff;
+                        float rawL = mL * smoothedVol;
+                        float rawR = mR * smoothedVol;
+                        if (Math.Abs(rawL) > 0.96f || Math.Abs(rawR) > 0.96f) clipped = true;
+
+                        float finL = SoftClip(rawL);
+                        float finR = SoftClip(rawR);
+                        outBuf[iL] = finL;
+                        outBuf[iR] = finR;
+
+                        float aL = Math.Abs(finL);
+                        float aR = Math.Abs(finR);
+                        float aM = Math.Max(aL, aR);
+                        if (aM > blockMicPeak) blockMicPeak = aM;
+                        if (aL > blockOutPeakL) blockOutPeakL = aL;
+                        if (aR > blockOutPeakR) blockOutPeakR = aR;
+                    }
+
+                    IntPtr dstPtr;
+                    int hrBuf = renderClient.GetBuffer(availFrames, out dstPtr);
+                    if (hrBuf == 0)
+                    {
+                        Marshal.Copy(outBuf, 0, dstPtr, sampleCount);
+                        renderClient.ReleaseBuffer(availFrames, 0);
+                    }
+                    else if (hrBuf == WasapiConstants.AUDCLNT_E_DEVICE_INVALIDATED)
+                    {
+                        StatusError?.Invoke("Thiết bị nghe thử đã bị ngắt kết nối.");
+                        break;
+                    }
+
+                    smoothMicPeak = blockMicPeak > smoothMicPeak ? blockMicPeak : (smoothMicPeak * 0.84f + blockMicPeak * 0.16f);
+                    smoothOutPeakL = blockOutPeakL > smoothOutPeakL ? blockOutPeakL : (smoothOutPeakL * 0.84f + blockOutPeakL * 0.16f);
+                    smoothOutPeakR = blockOutPeakR > smoothOutPeakR ? blockOutPeakR : (smoothOutPeakR * 0.84f + blockOutPeakR * 0.16f);
+
+                    _appMeter = 0f;
+                    _micMeter = Math.Min(1f, smoothMicPeak);
+                    _outMeterL = Math.Min(1f, smoothOutPeakL);
+                    _outMeterR = Math.Min(1f, smoothOutPeakR);
+                    _outMeter = Math.Max(_outMeterL, _outMeterR);
+                    _isDuckingActive = false;
+                    _isClipping = clipped;
+                }
+
+                audioClient.Stop();
+            }
+            catch (Exception ex)
+            {
+                if (!readyEvent.IsSet)
+                {
+                    reportStartupError("Lỗi khởi động phát lại nghe thử: " + ex.Message);
+                    readyEvent.Set();
+                }
+                else if (!_stopRequested)
+                {
+                    StatusError?.Invoke("Lỗi phát lại nghe thử: " + ex.Message);
+                }
+            }
+            finally
+            {
+                _isMonitorPreview = false;
+                _autoTune = null;
+                if (renderClient != null) try { Marshal.ReleaseComObject(renderClient); } catch { }
+                if (audioClient != null) try { Marshal.ReleaseComObject(audioClient); } catch { }
+                if (device != null) try { Marshal.ReleaseComObject(device); } catch { }
+                if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
+                if (hEvent != IntPtr.Zero) NativeMethods.CloseHandle(hEvent);
                 if (avrtHandle != IntPtr.Zero) NativeMethods.AvRevertMmThreadCharacteristics(avrtHandle);
                 NativeMethods.timeEndPeriod(1);
             }
